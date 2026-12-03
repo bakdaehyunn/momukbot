@@ -14,6 +14,7 @@ from momukbot.config import Settings
 from momukbot.core.models import RequestLocation
 from momukbot.core.parser import parse_request
 from momukbot.core.service import RecommendationService
+from momukbot.restaurant_knowledge import local_reply
 from momukbot.telegram_ops import (
     LEGACY_REGISTER_CHAT_ROOM_COMMAND,
     NEARBY_COMMAND,
@@ -85,6 +86,10 @@ class TelegramBot:
             command = parse_command(text)
             if command in {"/chatid", REGISTER_CHAT_ROOM_COMMAND, LEGACY_REGISTER_CHAT_ROOM_COMMAND}:
                 self.handle_admin_command(command, chat_id, chat, message, text)
+                return
+            if command == "/local":
+                if self.is_allowed(chat_id):
+                    self.send_message(chat_id, local_reply(command_argument(text)))
                 return
             if command == NEARBY_COMMAND:
                 if not self.is_allowed(chat_id):

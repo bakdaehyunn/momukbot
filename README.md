@@ -1,9 +1,20 @@
 # 뭐먹봇 (momukbot)
 
-> **Moved:** Momukbot's active food collection and recommendation development now
-> lives in [DaLife](https://github.com/bakdaehyunn/dalife). This repository
-> is retained as a legacy reference and rollback source; its standalone Telegram
-> agent is no longer used in the current installation.
+Momukbot is a standalone restaurant recommendation bot. Its optional local
+restaurant database is separate from the live-search recommendation flow.
+
+Import an existing restaurant snapshot into a new local file, then use
+`/local <area>` in Telegram or inspect coverage from the CLI:
+
+```bash
+mkdir -p .local
+python scripts/import_restaurant_snapshot.py /path/to/source.sqlite3 .local/restaurant-knowledge.sqlite3
+python -m momukbot.restaurant_knowledge
+python -m momukbot.restaurant_collector --area "<area>"
+```
+
+The collector previews by default. Use `--apply` to run the bounded Naver
+collection and write matches. Private data and credentials stay local.
 
 Kakao Local, Naver Blog 검색, AI 에이전트를 연결한 텔레그램 맛집 추천 봇입니다.
 
