@@ -1,192 +1,84 @@
-# 뭐먹봇 (momukbot)
+# 뭐먹봇 (Momukbot)
 
-Momukbot is a standalone restaurant recommendation bot. Its optional local
-restaurant database is separate from the live-search recommendation flow.
+뭐먹봇은 **사용자가 자주 가는 지역의 음식점 데이터를 쌓고, 현재 위치와 식사 조건에 맞는 후보를 추천하는** 개인 연구 프로젝트입니다. 음식점 수집과 추천을 분리해, 같은 검색 결과를 반복해서 가져오기보다 이미 모은 데이터를 활용하는 구조를 실험했습니다.
 
-Import an existing restaurant snapshot into a new local file, then use
-`/local <area>` in Telegram or inspect coverage from the CLI:
+## 데이터 수집과 거점 확장
 
-```bash
-mkdir -p .local
-python scripts/import_restaurant_snapshot.py /path/to/source.sqlite3 .local/restaurant-knowledge.sqlite3
-python -m momukbot.restaurant_knowledge
-python -m momukbot.restaurant_collector --area "<area>"
-```
+수집 거점은 사용자가 정한 역이나 좌표입니다. 특정 동네를 기본값으로 두지 않으며, 거점별 반경과 활성 여부, 출장용 거점의 종료일을 SQLite에서 관리합니다.
 
-The collector previews by default. Use `--apply` to run the bounded Naver
-collection and write matches. Private data and credentials stay local.
+1. 반경 안을 네 구역으로 나눠 돌아가며 탐색하고, 동일한 장소 ID는 한 번만 저장합니다. 장소가 여러 거점에 걸치면 장소는 그대로 두고 거점과의 연결만 추가합니다.
+2. 장소 발견과 근거 보강을 분리합니다. 새 장소만 계속 찾는 대신, 이미 저장된 식당 중 근거가 없는 곳도 별도 호출 예산 안에서 보강합니다. 후기 후보는 상호명과 지역 단서로 대조하되, 일치만으로 맛이나 품질을 확정하지 않습니다.
+3. 실행마다 신규·중복 장소 수와 호출 수를 기록합니다. 같은 반경의 네 구역을 모두 확인했는데도 신규 발견이 적으면 확대를 검토합니다. 다음 역 후보는 **표본 내 신규 장소 수 × 기존 거점과 겹치지 않는 면적 비율**로 비교하며, 사용자 승인 없이 거점을 추가하거나 반경을 넓히지 않는 설계입니다.
 
-Kakao Local, Naver Blog 검색, AI 에이전트를 연결한 텔레그램 맛집 추천 봇입니다.
+### 초기 탐색 전략을 선택한 근거
 
-뭐먹봇은 Telegram에서 "서면에서 해장할 건데 국밥 감자탕 위주로 추천해줘"처럼 물어보면, Kakao Local로 실제 장소와 지도 링크를 확인하고 Naver 블로그 후기가 매칭되는 후보만 AI가 평가해 카테고리별로 정리합니다.
+두 거점에서 반경 800m와 음식점 검색 4회라는 같은 예산으로 비교했습니다. 거점 이름과 좌표는 공개하지 않으며, 검색 응답은 메모리에서만 중복을 제거해 집계했습니다.
 
-개인 토큰이나 특정 실행 환경에 묶이지 않도록 Telegram, Kakao API, Naver API, AI 실행, 응답 정리, 호출량 관리를 각각 나눠 두었습니다. 작은 봇이지만 다른 사람이 자기 계정과 API 키로 실행해볼 수 있는 형태를 목표로 했습니다.
+| 탐색 방식 | 거점 A | 거점 B |
+| --- | ---: | ---: |
+| 네 방향에 한 번씩 호출 | 60곳 | 58곳 |
+| 두 방향을 먼저 조회하고, 결과가 더 많이 잘린 쪽을 다시 나눠 조회 | 44곳 | 43곳 |
 
-## 빠른 시작
+두 번째 방식은 두 거점 모두 첫 번째 방식에 없던 후보를 추가로 발견하지 못했습니다. **이번 실험에서는 밀집 구역에 호출을 집중하기보다 네 방향에 예산을 먼저 배분하는 편이 중복을 줄이고 더 많은 후보를 발견했습니다.** 그래서 초기 탐색은 4구역으로 시작합니다. 이후에는 구역 수를 고집하지 않고, 동일한 호출 예산으로 반경 안 추가 탐색과 바깥 구역·인접 거점을 비교해 **호출당 추가 발견 수**가 더 높은 쪽을 확장 후보로 제안하는 설계입니다.
 
-```bash
-git clone <repo-url>
-cd momukbot
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-momuk setup
-momuk doctor
-momuk recommend --area 서면 --topic "해장 국밥 감자탕" --dry-run
-momuk recommend "서면에서 해장 국밥 추천해줘" --dry-run
-momuk telegram
-```
+### 같은 예산에서 조회 깊이 비교
 
-로컬에서 한 번에 준비하려면 아래 스크립트를 사용할 수 있습니다.
+같은 4회 예산으로 네 방향을 한 페이지씩 볼 때와, 두 방향을 두 페이지씩 볼 때를 비교했습니다.
 
-```bash
-scripts/setup.sh
-```
+| 방식 | 거점 A: 고유 후보 / 4구역 결과에 없던 후보 | 거점 B: 고유 후보 / 4구역 결과에 없던 후보 |
+| --- | ---: | ---: |
+| 4구역 × 1페이지 | 60 / 기준 | 58 / 기준 |
+| 동·서 2구역 × 2페이지 | 59 / 12 | 58 / 20 |
+| 남·북 2구역 × 2페이지 | 60 / 27 | 60 / 9 |
 
-`momuk setup`은 `.env`를 만들고 Telegram, Kakao, Naver, Codex CLI 설정값을 입력받은 뒤 `doctor` 점검과 다음 검증 명령을 안내합니다. 기존 값이 있으면 Enter로 유지할 수 있고, token과 secret은 화면에 출력하지 않습니다.
+처음 탐색할 때는 4구역이 두 거점 모두에서 고유 후보 수가 가장 높은 것은 아니었지만, 거점 A에서는 중심에서 400m보다 먼 후보를 12곳 찾아 동·서 분할(8곳)과 남·북 분할(0곳)보다 넓게 발견했습니다. 반면 이미 4구역을 탐색한 뒤에는 다른 분할에서 새 후보가 나왔고, 더 효과적인 방향도 거점마다 달랐습니다. 따라서 **초기에는 여러 방향을 탐색하고, 이후에는 거점별로 호출당 미발견 후보가 더 많이 나온 방식에 예산을 배분**하는 것이 검증할 정책입니다. 장소 응답은 저장하지 않았습니다.
 
-```env
-TELEGRAM_BOT_TOKEN=
-TELEGRAM_ALLOWED_CHAT_IDS=
-TELEGRAM_ADMIN_USER_IDS=
-MOMUK_ALLOW_ALL_CHATS=false
-MOMUK_LLM_REQUEST_PARSER_ENABLED=true
-MOMUK_STORE_RAW_RESPONSE=false
+## 추천과 RAG
 
-NAVER_CLIENT_ID=
-NAVER_CLIENT_SECRET=
-NAVER_DAILY_SOFT_LIMIT=24000
-KAKAO_REST_API_KEY=
+기존 로컬 추천의 기준선은 **지역·음식 종류로 후보를 좁힌 뒤, 근거 일치 점수와 연결된 근거 수로 정렬**하는 방식입니다. 별도의 오프라인 랭커는 **현재 위치와 검색 반경, 필수·제외 태그**로 후보를 거른 뒤 거리·요청 적합도·근거 품질·개인 취향 점수로 순위를 정합니다. 현재 위치를 바꿔도 배치 수집 거점은 바뀌지 않습니다.
 
-AGENT_PROVIDER=codex_cli
-CODEX_BIN=codex
-```
+### 음식점 추천 점수 설계
 
-## 필요한 준비
+점수표의 목적은 모든 사람에게 좋은 식당을 고르는 것이 아니라, **이번 요청에 맞는 후보를 고르고 왜 그 순서인지 설명하는 것**입니다.
 
-- Telegram Bot Token: BotFather에서 새 봇을 만들고 token을 발급받습니다.
-- Telegram Chat ID: `TELEGRAM_ALLOWED_CHAT_IDS`는 수동 허용 목록입니다. 비워두면 등록된 momukbot 채팅방에서만 동작합니다.
-- Telegram Admin User ID: 본인 user id를 `TELEGRAM_ADMIN_USER_IDS`에 넣으면 `/chatid`, `/set_chat_room` 명령으로 momukbot 채팅방을 확인하거나 등록할 수 있습니다.
-  전역 Telegram 메뉴에는 `/chatid`만 노출하고, `/set_chat_room`은 직접 입력하거나 등록된 뭐먹봇 방의 scoped 메뉴에서 사용합니다.
-- 전체 채팅 허용: 초기 테스트 목적으로 모든 채팅을 허용해야 할 때만 `MOMUK_ALLOW_ALL_CHATS=true`를 명시합니다.
-- LLM 요청 파서: 기본값은 `MOMUK_LLM_REQUEST_PARSER_ENABLED=true`입니다. 자유 문장 요청을 구조화할 때만 사용하고, 장소 검증과 최종 추천은 기존 Kakao Local + Naver Blog 파이프라인을 따릅니다.
-- Kakao Local API: Kakao Developers에서 REST API 키를 발급받고 `KAKAO_REST_API_KEY`에 설정합니다. 장소 존재, 카테고리, 주소, 최종 지도 링크에 사용합니다.
-- Naver Search API: Naver Developers에서 검색 API client id/secret을 발급받습니다. 블로그 검색을 후기 근거로만 사용합니다.
-- Codex CLI: 본인 PC에 설치되고 로그인된 `codex` CLI를 사용합니다. 이 저장소에는 작성자의 Codex 계정이나 실행 경로가 들어있지 않습니다.
+- **필수·제외 조건은 점수보다 먼저 적용합니다.** 국밥을 제외해 달라는 요청을 가까운 거리나 많은 후기 점수로 뒤집지 않기 위해서입니다.
+- **현재 요청을 장기 취향보다 우선합니다.** 평소 좋아하는 음식과 오늘 먹고 싶은 음식은 다를 수 있습니다. 개인 취향은 요청을 통과한 후보의 순위를 보정하며, 신호가 없으면 중립으로 처리합니다.
+- **거리와 근거를 따로 계산합니다.** 가까운 식당이 반드시 근거가 충분한 것은 아닙니다. 항목별 점수를 남기면 더 먼 식당이 앞선 이유가 요청 적합도 때문인지, 근거 때문인지 확인할 수 있습니다.
+- **요청 해석과 순위 결정을 분리합니다.** LLM이 문장을 해석하더라도, 같은 조건과 같은 데이터라면 코드는 같은 순위를 계산합니다. 추천이 어긋났을 때 해석 오류와 점수표 문제를 따로 확인할 수 있습니다.
 
-## 명령어
+가중치는 **요청 적합도를 가장 우선하고, 거리와 근거를 같은 비중으로 비교하며, 개인 취향은 작게 보정한다**는 초기 가설입니다. 점수표의 구조를 선택한 이유와 가중치가 최적인지는 별개입니다. 같은 요청과 후보를 놓고 **가까운 순**과 비교해 실제로 고를 만한 곳이 상위 세 곳에 더 자주 들어오는지 검증합니다.
 
-```bash
-momuk init
-momuk setup
-momuk doctor
-momuk recommend --area 서면 --topic "해장 국밥 감자탕" --dry-run
-momuk recommend --area 서면 --topic "해장 국밥 감자탕"
-momuk recommend "서면에서 해장 국밥 추천해줘" --dry-run
-momuk parse "오목교역 곱창 맛집 추천"
-momuk rooms
-momuk discover-chat
-momuk send-test --chat-id <telegram-chat-id>
-momuk setup-telegram
-momuk telegram-commands show
-momuk telegram-commands sync
-momuk quota
-momuk events --limit 20
-momuk history clear --yes
-momuk telegram
-```
-
-- `init`: `.env.example` 기반으로 `.env` 생성
-- `setup`: `.env` 생성/수정, Telegram chat id 자동 탐색, command menu 동기화 선택, `doctor` 점검, 다음 검증 명령 안내
-- `doctor`: Telegram, Kakao Local, Naver Blog, Codex CLI, 로컬 상태 디렉터리 점검
-- `recommend`: CLI에서 추천 실행. `--area/--topic` 방식과 Telegram처럼 자연어 입력하는 방식을 모두 지원
-- `parse`: 자연어 요청을 검색 없이 파싱하고 rule/LLM 라우팅 근거를 출력
-- `rooms`: 등록된 momukbot Telegram 채팅방과 실제 허용 상태 확인
-- `discover-chat`: bot이 받은 최근 업데이트에서 chat id, 이름, 타입 확인
-- `send-test`: 명시한 대상에 Telegram 테스트 메시지 전송. 기본 자동 전송은 하지 않으며 `--chat-id`, `--registered`, `--allowed` 중 하나를 지정해야 함
-- `setup-telegram`: Telegram 설정 상태와 다음에 입력할 명령 안내
-- `telegram-commands show`: Bot command menu 확인
-- `telegram-commands sync`: 전역 Bot command menu는 `/chatid`만 두고, 등록된 momukbot 채팅방에는 `/chatid`, `/set_chat_room` scoped menu를 동기화
-- `quota`: Naver Blog API soft limit 사용량 확인
-- `events`: 최근 추천 요청의 구조화 이벤트를 확인. raw chat id, raw 좌표, secret은 기록하지 않음
-- `history clear --yes`: 로컬 sqlite 추천 기록 삭제
-- `telegram`: Telegram polling bot 실행
-
-Telegram에서 관리자 user id가 설정된 사용자는 아래 명령을 사용할 수 있습니다.
-
-- `/chatid`: 현재 채팅방의 id, 타입, 이름 확인
-- `/set_chat_room`: 현재 채팅방을 이 봇의 사용 방으로 등록
-
-초기 설정 중 bot이 최근 메시지를 받은 Telegram chat을 `TELEGRAM_ALLOWED_CHAT_IDS`에 저장할 수 있습니다. 또는 `momuk telegram`을 실행한 뒤 관리자 사용자가 `/set_chat_room`을 보내 런타임 등록 방식으로 설정할 수 있습니다.
-등록된 momukbot 채팅방 정보는 `.local/state/telegram_rooms.json`에 저장됩니다. `/set_chat_room`으로 등록된 방은 `TELEGRAM_ALLOWED_CHAT_IDS`에 없어도 자동으로 momukbot 허용 대상에 포함됩니다.
-이미 다른 방이 등록된 상태에서 새 방을 등록하려면 오등록 방지를 위해 `/set_chat_room confirm`을 한 번 더 보내야 합니다.
-
-허용 방식은 두 가지를 합쳐서 봅니다.
-
-- `TELEGRAM_ALLOWED_CHAT_IDS`: `.env`에 직접 적는 수동 허용 목록
-- `/set_chat_room`: Telegram에서 관리자 명령으로 저장하는 런타임 등록 목록
-
-둘 중 하나라도 설정되어 있으면 해당 목록에 포함된 채팅방에서만 일반 맛집 요청을 처리합니다.
-
-둘 다 비어 있으면 일반 맛집 요청은 처리하지 않습니다. 테스트 목적으로 모든 채팅을 허용하려면 `.env`에 `MOMUK_ALLOW_ALL_CHATS=true`를 명시하세요.
-
-기존 다른 봇에서 분리한 로컬 상태가 남아 `reminder_chat_id`와 `momuk_chat_id`가 같은 값이면 뭐먹봇은 해당 방을 유효한 등록 방으로 쓰지 않습니다. 이 경우 `.local/state/telegram_rooms.json`을 백업 후 정리하고, 올바른 Telegram 채팅방에서 `/set_chat_room`을 다시 실행하세요.
-
-## macOS 자동 실행
-
-Telegram polling bot을 launchd로 계속 실행하려면 아래 스크립트를 사용합니다.
-
-```bash
-scripts/install_launch_agent.sh
-scripts/uninstall_launch_agent.sh
-```
-
-LaunchAgent는 `momuk telegram`을 `KeepAlive`로 실행합니다. 로그는 `.local/logs/telegram.stdout.log`, `.local/logs/telegram.stderr.log`에 기록됩니다.
-
-## 응답 정책
-
-- 한 번의 요청에 최대 30개 후보를 추천합니다.
-- 현재 시간 기준으로 영업 중이거나 영업 가능성이 높은 곳을 우선합니다.
-- Kakao Local로 장소 존재/카테고리/주소/지도 링크를 먼저 확인하고, 매칭되는 네이버 블로그 근거가 있는 후보만 추천합니다.
-- Kakao `place_url`이 없는 후보는 추천 후보에서 제외합니다.
-- 넓은 블로그 검색에서 Kakao 후보 매칭이 부족하면 상위 미매칭 후보 일부를 `지역 + 장소명 + 후기`로 추가 확인합니다.
-- 블로그 검색 결과는 최신성, 지역/주제 매칭, 방문 후기 표현, 영업시간 힌트, 광고 의심 표현을 기준으로 내부 점수를 계산하고, 후보당 상위 근거를 LLM 평가 컨텍스트로 넘깁니다.
-- LLM은 검증된 후보 안에서 사용자 원문 의도, 근거 품질, 메뉴군, 사용 상황, 리스트 다양성 그룹을 평가하고 재정렬하며, 새 후보 생성이나 외부 검색 fallback으로 쓰지 않습니다.
-- 최종 추천 항목은 이번 요청의 Kakao Local + Naver Blog context 안에서 확인된 후보여야 합니다.
-- Kakao Local 후보는 장소 존재 확인 정보로만 사용하며, 블로그 확인 없이 최종 추천을 채우지 않습니다.
-- 블로그 근거가 확인된 후보가 요청 개수보다 적으면 확인된 개수만 응답하고, 확인되지 않은 후보는 제외합니다.
-- 결과는 카테고리별로 묶어 출력합니다.
-- 각 장소에는 참고 가능한 네이버 블로그 링크와 Kakao Local 주소, Kakao 지도 링크를 붙입니다.
-- Kakao API 키가 없거나 Kakao Local이 실패하면 추천을 중단합니다. Naver Local로 대체하지 않습니다.
-- Naver Blog API 키가 없거나 soft limit을 넘거나 블로그 근거가 매칭되지 않으면 LLM 자체 검색으로 대체하지 않고 안내 메시지를 반환합니다.
-
-## 구조
+오프라인 랭커는 먼저 검색 반경과 명시적인 필수 조건으로 후보를 거릅니다. 그다음 각 항목을 0~1로 환산해서 100점 기준으로 정렬합니다. 아래 가중치는 **실험용 초기값**이며, 기존 텔레그램 추천에 적용하거나 실사용으로 검증한 값은 아닙니다.
 
 ```text
-Telegram
-  -> chat.TelegramBot
-  -> core.RecommendationService
-  -> search.HybridSearchProvider
-     -> search.KakaoLocalCandidateProvider
-     -> search.NaverBlogEvidenceProvider
-  -> agent.CodexCliAgent
-  -> core.formatter
-  -> Telegram
+추천 점수 = 100 × (0.40 × 요청 적합도 + 0.25 × 거리 적합도
+                 + 0.25 × 근거 신뢰도 + 0.10 × 개인 취향
+                 − 0.10 × 반복 노출도)
+최종 점수는 0~100으로 제한
 ```
 
-자세한 설계 의도는 [docs/architecture.md](docs/architecture.md)를 참고하세요.
+| 항목 | 계산 기준 |
+| --- | --- |
+| 요청 적합도 | 필수 조건을 통과한 후보의 메뉴·음식 종류와 요청이 얼마나 일치하는지 평가합니다. 선호 조건이 없으면 모든 후보에 같은 중립값을 적용합니다. |
+| 거리 적합도 | `1 − 직선거리 / 검색 반경`을 사용합니다. 직선거리를 도보 시간으로 표시하지 않습니다. |
+| 근거 신뢰도 | 동일 지점 일치 여부, 최신성, 출처의 독립성을 평가합니다. 게시물 수만으로 점수가 계속 오르지 않게 하고, 근거가 없으면 미확인으로 표시합니다. |
+| 개인 취향 | 저장, 좋아요, 비선호 등 명시적 행동을 반영합니다. 신호가 없으면 중립값 0.5를 적용하며, 무반응을 비선호로 간주하지 않습니다. |
+| 반복 노출도 | 최근 추천에 자주 등장한 후보에만 감점을 줍니다. 사용자가 특정 식당을 다시 요청한 경우에는 적용하지 않습니다. |
 
-## 보안
+직접 작성했거나 재사용이 허용된 JSON 후보로 `python -m momukbot.rank_local 입력.json`을 실행하면 총점, 항목별 점수, 근거 참조가 나옵니다. 입력은 `request`(필수: `latitude`, `longitude`, `radius_m`, `as_of`), `candidates`(항목별 필수: `id`, `name`, `latitude`, `longitude`)로 구성합니다. 과거 API 수집 DB를 읽거나 외부 API를 호출하지 않습니다.
 
-`.env`, sqlite, log, state 파일은 커밋하지 않습니다. 공개 전에는 아래 검사를 실행하세요.
+초기 평가는 **상위 3곳에 실제로 고를 만한 후보가 있는지, 같은 식당이 반복되는지, 근거가 없는 주장을 만들지 않는지**를 기준선과 비교하는 방식입니다.
 
-기본값은 AI 원문 응답을 sqlite에 저장하지 않습니다. 디버깅 목적으로 원문 저장이 필요할 때만 `.env`에 `MOMUK_STORE_RAW_RESPONSE=true`를 설정하세요.
+등록된 텔레그램 개인 채팅에서 `/offline [선호 태그]`를 입력하고 위치를 공유하면, 별도로 관리하는 `.local/owned-restaurants.json`의 `candidates`만 사용해 직선거리 1.5km 안의 후보를 최대 세 곳 보여줍니다. 이 경로는 기존 수집 DB나 외부 장소 검색을 사용하지 않습니다.
 
-```bash
-scripts/preflight_public.sh
-pytest
-```
+`/offlineask 1km 안에서 국밥 빼고 한식 추천`은 자연어 요청을 반경·필수·제외·선호 태그로 해석합니다. 모델에는 요청 문장만 전달하고, 추천에는 공유 위치와 검증된 조건을 적용합니다. 모델은 점수표를 바꿀 수 없습니다. 해석할 수 없는 조건은 무시하고 추천하지 않고, 요청을 다시 입력하도록 안내합니다. 결과에는 적용 조건을 표시하며 로컬 로그에는 구조화된 조건과 순위별 점수만 남깁니다. 원문과 위치 좌표는 이 로그에 저장하지 않습니다.
 
-## 라이선스
+근거 기반 설명은 선택 사항입니다. `MOMUK_OFFLINE_LLM_EXPLANATIONS=1`이면 구성된 모델에 정렬된 후보와 점수, 근거 참조를 전달합니다. 모델은 설명에 강조할 점수 항목만 선택하고, 프로그램이 결과를 검증해 설명 문구를 만듭니다. 순위나 점수는 바뀌지 않으며, 유효하지 않은 모델 응답은 무시합니다. 이 옵션은 모델에 후보 데이터를 전달하므로 외부 처리가 허용된 데이터에만 사용합니다.
 
-MIT
+### 검증 범위
+
+- 실제 모델에 테스트 문장을 입력해 1km 반경, 국밥 제외, 한식 선호를 분리했고, 합성 후보에서 이 조건을 적용해 상위 세 곳을 고르는 것을 확인했습니다.
+- 모의 텔레그램으로 명령, 위치 공유, 추천 응답과 점수 기록을 검증했습니다. 실제 식당 데이터로 텔레그램 왕복 검증을 한 것은 아닙니다.
+- 취향과 반복 노출 점수는 제공된 입력을 사용합니다. 사용자 행동으로 이 점수를 자동 갱신하는 기능은 연결되지 않았습니다.
+
+장기 보관과 재사용은 이용 조건상 허용된 데이터나 사용자가 직접 기록한 정보에 한정하는 것이 설계 원칙입니다. 인증 정보, 개인 기록, 로컬 데이터베이스는 저장소에 포함하지 않습니다.

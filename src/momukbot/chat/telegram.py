@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -12,9 +13,11 @@ from typing import Any, Callable
 from momukbot.chat.nearby_state import NearbyState, PendingNearbySelection
 from momukbot.config import Settings
 from momukbot.core.models import RequestLocation
+from momukbot.core.local_intent import interpret
 from momukbot.core.parser import parse_request
 from momukbot.core.service import RecommendationService
 from momukbot.restaurant_knowledge import local_reply
+from momukbot.rank_local import nearby_reply
 from momukbot.telegram_ops import (
     LEGACY_REGISTER_CHAT_ROOM_COMMAND,
     NEARBY_COMMAND,
@@ -34,6 +37,8 @@ class TelegramJob:
     text: str
     chat_type: str = ""
     location: RequestLocation | None = None
+    offline: bool = False
+    interpret_offline: bool = False
 
 
 class TelegramBot:
@@ -52,6 +57,7 @@ class TelegramBot:
         self.busy_chats: set[str] = set()
         self.busy_lock = threading.Lock()
         self.nearby_state = NearbyState()
+        self.offline_location_request: tuple[str, float, str, bool] | None = None
         self.pending_location_text = self.nearby_state.pending_location_text
         self.pending_nearby_selection = self.nearby_state.pending_nearby_selection
         self.worker_started = False
@@ -87,6 +93,17 @@ class TelegramBot:
             if command in {"/chatid", REGISTER_CHAT_ROOM_COMMAND, LEGACY_REGISTER_CHAT_ROOM_COMMAND}:
                 self.handle_admin_command(command, chat_id, chat, message, text)
                 return
+            if command in {"/offline", "/offlineask"}:
+                if chat_type == "private" and chat_id == read_room_state(self.settings).momuk_chat_id and self.is_allowed(chat_id):
+                    parts = text.strip().split(maxsplit=1)
+                    argument = parts[1] if len(parts) == 2 else ""
+                    natural = command == "/offlineask"
+                    if natural and not 1 <= len(argument) <= 500:
+                        self.send_message(chat_id, "예: /offlineask 1km 안에서 국밥 빼고 한식 추천")
+                        return
+                    self.offline_location_request = (chat_id, time.monotonic() + 300, argument, natural)
+                    self.send_location_request(chat_id)
+                return
             if command == "/local":
                 if self.is_allowed(chat_id):
                     self.send_message(chat_id, local_reply(command_argument(text)))
@@ -107,6 +124,25 @@ class TelegramBot:
             latitude = _float_or_none(location.get("latitude"))
             longitude = _float_or_none(location.get("longitude"))
             if latitude is None or longitude is None:
+                return
+            offline = self.offline_location_request
+            if offline and offline[0] == chat_id:
+                self.offline_location_request = None
+                if time.monotonic() > offline[1]:
+                    self.send_message(chat_id, "위치 요청이 만료됐어요. /offline을 다시 입력해주세요.",
+                                      reply_markup={"remove_keyboard": True})
+                    return
+                if offline[3] or os.environ.get("MOMUK_OFFLINE_LLM_EXPLANATIONS") == "1":
+                    self.enqueue_job(TelegramJob(chat_id=chat_id, text=offline[2],
+                                                location=RequestLocation(latitude, longitude),
+                                                offline=True, interpret_offline=offline[3]))
+                    return
+                try:
+                    reply = nearby_reply(latitude, longitude, tuple(offline[2].split()),
+                                         audit_path=self.settings.log_dir / "offline-rankings.jsonl")
+                except (OSError, KeyError, TypeError, ValueError):
+                    reply = "직접 등록한 추천 데이터의 형식을 확인해주세요."
+                self.send_message(chat_id, reply, reply_markup={"remove_keyboard": True})
                 return
             self.nearby_state.start_selection(
                 chat_id,
@@ -249,6 +285,28 @@ class TelegramBot:
                 self.jobs.task_done()
 
     def process_job(self, job: TelegramJob) -> None:
+        if job.offline and job.location:
+            conditions = None
+            if job.interpret_offline:
+                try:
+                    conditions = interpret(job.text, self.service.agent.generate)
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    self.send_message(
+                        job.chat_id,
+                        "조건을 해석하지 못했어요. /offlineask로 반경·음식 조건을 다시 입력하거나 /offline을 사용해주세요.",
+                        reply_markup={"remove_keyboard": True},
+                    )
+                    return
+            try:
+                reply = nearby_reply(job.location.latitude, job.location.longitude, tuple(job.text.split()),
+                                     conditions=conditions,
+                                     explain=self.service.agent.generate
+                                     if os.environ.get("MOMUK_OFFLINE_LLM_EXPLANATIONS") == "1" else None,
+                                     audit_path=self.settings.log_dir / "offline-rankings.jsonl")
+            except (OSError, KeyError, TypeError, ValueError):
+                reply = "직접 등록한 추천 데이터의 형식을 확인해주세요."
+            self.send_message(job.chat_id, reply, reply_markup={"remove_keyboard": True})
+            return
         typing = self.start_chat_action(job.chat_id, "typing")
         try:
             start = time.monotonic()

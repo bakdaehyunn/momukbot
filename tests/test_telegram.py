@@ -1,5 +1,8 @@
 import json
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from momukbot.rank_local import nearby_reply
 from momukbot.chat.telegram import (
     PendingNearbySelection,
     TelegramBot,
@@ -305,6 +308,51 @@ def test_registered_momuk_room_enqueues_job_outside_env_allowlist(tmp_path: Path
 
     job = bot.jobs.get_nowait()
     assert job == TelegramJob(chat_id="-100999", text="서면 맛집 추천")
+
+
+def test_offlineask_location_ranks_only_eligible_owned_candidates(tmp_path, monkeypatch):
+    tmp_path.joinpath("telegram_rooms.json").write_text(
+        json.dumps({"momuk_chat_id": "123"}), encoding="utf-8"
+    )
+    path = tmp_path / "synthetic-restaurants.json"
+    rows = [
+        ("a", "Fixture A", 37, ["한식"]),
+        ("b", "Fixture B", 37.001, ["한식"]),
+        ("c", "Fixture C", 37.002, ["한식"]),
+        ("d", "Fixture D", 37.003, ["한식"]),
+        ("soup", "Excluded soup", 37, ["한식", "국밥"]),
+        ("far", "Outside radius", 37.02, ["한식"]),
+    ]
+    path.write_text(json.dumps({"candidates": [
+        dict(id=key, name=name, latitude=lat, longitude=127, tags=tags)
+        for key, name, lat, tags in rows
+    ]}), encoding="utf-8")
+    monkeypatch.setattr("momukbot.chat.telegram.nearby_reply", partial(nearby_reply, path=path))
+    monkeypatch.delenv("MOMUK_OFFLINE_LLM_EXPLANATIONS", raising=False)
+    prompts = []
+
+    def generate(prompt):
+        prompts.append(prompt)
+        return json.dumps({
+            "radius_m": 1000, "required_tags": [], "excluded_tags": ["국밥"],
+            "preferred_tags": ["한식"], "supported": True,
+        })
+
+    bot = RecordingTelegramBot(make_settings(tmp_path), service=SimpleNamespace(
+        agent=SimpleNamespace(generate=generate),
+    ))
+    chat = {"id": 123, "type": "private"}
+    bot.handle_update({"message": {"chat": chat, "text": "/offlineask 1km 안, 국밥 제외, 한식 선호"}})
+    assert bot.calls[-1][1]["reply_markup"]["keyboard"][0][0]["request_location"]
+    bot.handle_update({"message": {"chat": chat, "location": {"latitude": 37, "longitude": 127}}})
+    bot.process_job(bot.jobs.get_nowait())
+    reply = bot.calls[-1][1]["text"]
+    assert "제외 국밥" in reply
+    assert reply.index("Fixture A") < reply.index("Fixture B") < reply.index("Fixture C")
+    assert all(name not in reply for name in ("Fixture D", "Excluded soup", "Outside radius"))
+    assert len(prompts) == 1 and "Fixture A" not in prompts[0]
+    audit = json.loads((bot.settings.log_dir / "offline-rankings.jsonl").read_text())
+    assert [row["id"] for row in audit["ranked"]] == ["a", "b", "c"]
 
 
 def test_legacy_reminder_room_does_not_allow_regular_message(tmp_path: Path) -> None:
